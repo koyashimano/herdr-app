@@ -690,6 +690,8 @@ struct MacWindowState {
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
+    // HERDR: a Control key equivalent left to the menus, handled if it comes back as `keyDown:`.
+    deferred_control_key_equivalent: Option<DeferredKeyEquivalent>,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
@@ -1230,6 +1232,7 @@ impl MacWindow {
                     appearance_changed_callback: None,
                     input_handler: None,
                     last_key_equivalent: None,
+                    deferred_control_key_equivalent: None,
                     last_left_mouse_down_event: None,
                     synthetic_drag_counter: 0,
                     traffic_light_position: titlebar
@@ -2903,9 +2906,31 @@ extern "C" fn handle_key_equivalent(
     _: Sel,
     native_event: *mut AnyObject,
 ) -> Bool {
-    if native_views::is_routing_key_equivalent(&unsafe { get_window_state(this) }) {
+    let window_state = unsafe { get_window_state(this) };
+    if native_views::is_routing_key_equivalent(&window_state) {
+        // HERDR: don't let a deferred key from an earlier press linger.
+        if let Some(mut lock) = window_state.try_lock() {
+            lock.deferred_control_key_equivalent = None;
+        }
         return Bool::NO;
     }
+
+    // HERDR: Cocoa ordering for Control keys (no Cmd): menus first, then the view in
+    // `keyDown:`. Returning NO lets AppKit try the main menu, which is the only way the
+    // Services menu fills and runs key equivalents (e.g. a user's Ctrl+M service); Herdr's
+    // own menu items with Control shortcuts run their action from there. If no menu takes
+    // the key, AppKit sends `keyDown:` and `handle_key_down` runs the usual key-equivalent
+    // handling. Trade-off: like other Cocoa apps (and Herdr's non-terminal views), a
+    // matching but disabled menu item, such as a text service Herdr can't serve, swallows
+    // the key.
+    let deferred = unsafe { deferrable_key_equivalent(native_event) }
+        .filter(|deferred| defers_key_equivalent_to_menus(&deferred.key_down.keystroke));
+    let defer = deferred.is_some();
+    window_state.lock().deferred_control_key_equivalent = deferred;
+    if defer {
+        return Bool::NO;
+    }
+
     let handled = handle_key_event(this, native_event, true);
     // A handled key equivalent never reaches `keyDown:`, so draw for it here.
     if handled.as_bool() {
@@ -2915,8 +2940,56 @@ extern "C" fn handle_key_equivalent(
 }
 
 extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
-    handle_key_event(this, native_event, false);
+    // HERDR: a Control key equivalent that no menu took arrives here; handle it exactly as
+    // the key equivalent it was. `take()` and the exact match (same event, so same
+    // timestamp) keep a key a menu took from matching a later press or key repeat.
+    let window_state = unsafe { get_window_state(this) };
+    let previous = window_state.lock().deferred_control_key_equivalent.take();
+    let is_deferred =
+        previous.is_some() && previous == unsafe { deferrable_key_equivalent(native_event) };
+    if is_deferred {
+        handle_key_event(this, native_event, true);
+        // Nothing follows this `keyDown:`, so there is no duplicate for it to suppress.
+        window_state.lock().last_key_equivalent = None;
+    } else {
+        handle_key_event(this, native_event, false);
+    }
     draw_after_input(this);
+}
+
+/// HERDR: A key equivalent left to the menus, with its event's timestamp: `keyDown:` gets
+/// the same `NSEvent`, while a new press or a key repeat is a new event.
+#[derive(Clone, Debug, PartialEq)]
+struct DeferredKeyEquivalent {
+    key_down: KeyDownEvent,
+    timestamp: f64,
+}
+
+/// HERDR: The key down in `native_event`, with its timestamp.
+unsafe fn deferrable_key_equivalent(native_event: *mut AnyObject) -> Option<DeferredKeyEquivalent> {
+    unsafe {
+        let Some(PlatformInput::KeyDown(key_down)) = platform_input_from_native(native_event, None)
+        else {
+            return None;
+        };
+        let timestamp: f64 = msg_send![native_event, timestamp];
+        Some(DeferredKeyEquivalent {
+            key_down,
+            timestamp,
+        })
+    }
+}
+
+/// HERDR: Whether a key equivalent is left to the menus before GPUI sees it: Control
+/// without Cmd (Cmd shortcuts stay with GPUI's key-equivalent handling). Tab and Escape
+/// are handled now, as before, because neither would reach `keyDown:`: `NSWindow
+/// sendEvent:` takes Ctrl+Tab for key-view navigation, and turns Ctrl+Esc into a second
+/// `performKeyEquivalent:` with a plain Escape (losing `ctrl-tab` / `ctrl-shift-tab`,
+/// `ctrl-alt-shift-escape`, and these keys in terminal programs).
+fn defers_key_equivalent_to_menus(keystroke: &Keystroke) -> bool {
+    keystroke.modifiers.control
+        && !keystroke.modifiers.platform
+        && !matches!(keystroke.key.as_str(), "tab" | "escape")
 }
 
 extern "C" fn handle_key_up(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
@@ -4460,6 +4533,72 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menus_get_control_key_equivalents_without_cmd_first_except_tab_and_escape() {
+        let defers = |source: &'static str| {
+            defers_key_equivalent_to_menus(&Keystroke::parse(source).expect(source))
+        };
+
+        for deferred in [
+            "ctrl-m",
+            "ctrl-shift-m",
+            "ctrl-alt-m",
+            "fn-ctrl-f1",
+            "ctrl-left",
+        ] {
+            assert!(defers(deferred), "{deferred}");
+        }
+        for handled_now in [
+            "ctrl-tab",
+            "ctrl-shift-tab",
+            "ctrl-alt-tab",
+            "ctrl-escape",
+            "ctrl-shift-escape",
+            "ctrl-alt-shift-escape",
+            "ctrl-cmd-m",
+            "cmd-m",
+            "alt-m",
+            "fn-f1",
+            "m",
+            "tab",
+        ] {
+            assert!(!defers(handled_now), "{handled_now}");
+        }
+    }
+
+    #[test]
+    fn deferred_key_equivalent_matches_only_the_same_event() {
+        let key_down = |source: &'static str, is_held: bool| KeyDownEvent {
+            keystroke: Keystroke::parse(source).expect(source),
+            is_held,
+            prefer_character_input: false,
+        };
+        let deferred = |source, is_held, timestamp| DeferredKeyEquivalent {
+            key_down: key_down(source, is_held),
+            timestamp,
+        };
+
+        // The `keyDown:` for the deferred event.
+        assert_eq!(
+            deferred("ctrl-m", false, 1.0),
+            deferred("ctrl-m", false, 1.0)
+        );
+        // A new press after a menu took the previous one, or a key repeat.
+        assert_ne!(
+            deferred("ctrl-m", false, 1.0),
+            deferred("ctrl-m", false, 2.0)
+        );
+        assert_ne!(
+            deferred("ctrl-m", false, 1.0),
+            deferred("ctrl-m", true, 2.0)
+        );
+        // A different key.
+        assert_ne!(
+            deferred("ctrl-m", false, 1.0),
+            deferred("ctrl-j", false, 1.0)
+        );
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {
