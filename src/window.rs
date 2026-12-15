@@ -629,6 +629,8 @@ pub struct AppWindow {
     place_write: Option<Task<()>>,
     /// Tells mods when the window stops or starts being shown (`window().visible`).
     _visibility: Option<Subscription>,
+    /// Tells the focused terminal when the window becomes active or inactive.
+    _activation: Option<Subscription>,
 }
 
 impl AppWindow {
@@ -746,6 +748,7 @@ impl AppWindow {
             _place: None,
             place_write: None,
             _visibility: None,
+            _activation: None,
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
@@ -758,6 +761,13 @@ impl AppWindow {
         w._visibility = Some(cx.observe_window_visibility(window, |this, _, window, cx| {
             if mods::publish_window(this.window_json(window)) {
                 this.refresh_snapshot_mods(cx);
+            }
+        }));
+        // A hidden window (Cmd+H, minimized, another Space) draws no frame for
+        // render to report the change in.
+        w._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
+            for t in this.terms.values() {
+                t.view.update(cx, |view, cx| view.report_focus(window, cx));
             }
         }));
         let closing = cx.weak_entity();
@@ -9253,6 +9263,78 @@ export default class Probe extends View {
             assert_eq!(seen(cx), Some(json!(true)), "focused: {:?}", crate::mods::shared("probe.seen"));
             cx.deactivate_window();
             assert_eq!(seen(cx), Some(json!(false)), "blurred: {:?}", crate::mods::shared("probe.seen"));
+        }
+    }
+
+    /// A hidden window draws no frame, yet the focused terminal's program
+    /// still hears that the window lost and regained focus.
+    #[test]
+    fn the_focused_terminal_follows_window_activation_without_a_frame() {
+        in_own_process("activation_focus");
+    }
+
+    #[gpui::test]
+    fn activation_focus(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("activation_focus") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "export default () => null;", json!({
+            "id": "root", "type": "row", "children": [
+                {"id": "main", "type": "block", "content": {"tab": "active"}}
+            ]
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+            this.model.add_tab("s1", crate::model::Tab::new("b", "b", "pb", "t2"));
+            this.model.select_tab("a");
+            for address in ["t1", "t2"] {
+                this.live.insert(address.into(), json!({"address": address}));
+            }
+            this.sync(window, cx);
+        }));
+        cx.run_until_parked();
+        // Both terminals try the (offline) core first, the hidden tab by its
+        // attach deadline; then stand in for a successful attach.
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let (core, frames) = crate::hc::test_core(true);
+        let pane = |cx: &mut gpui::VisualTestContext, id: &str| view.read_with(cx, |this, _| this.terms[id].focus.clone());
+        for (id, channel) in [("pa", 7), ("pb", 8)] {
+            view.read_with(cx, |this, _| this.terms[id].view.clone()).update(cx, |terminal, _| terminal.use_test_channel(core.clone(), channel));
+        }
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let focus = pane(cx, "pa");
+        cx.update(|window, cx| focus.focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!(crate::hc::sent_focus(&frames), [(7, true)]);
+
+        // Another tab comes forward while the window is in the background.
+        cx.deactivate_window();
+        assert_eq!(crate::hc::sent_focus(&frames), [(7, false)]);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.select_tab("b");
+            this.sync(window, cx);
+        }));
+        cx.run_until_parked();
+        // The test platform draws every dirty window, so pb was drawn in the
+        // background. Nothing is drawn from here on: the window's activation
+        // gives it focus.
+        cx.skip_drawing();
+        let focus = pane(cx, "pb");
+        cx.update(|window, _| assert!(focus.is_focused(window), "the shown tab's pane has the keyboard"));
+        assert_eq!(crate::hc::sent_focus(&frames), [], "nothing while the window is in the background");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(crate::hc::sent_focus(&frames), [(8, true)], "only the pane shown now gains focus");
+
+        for _ in 0..2 {
+            cx.deactivate_window();
+            assert_eq!(crate::hc::sent_focus(&frames), [(8, false)], "the window went to the background");
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            assert_eq!(crate::hc::sent_focus(&frames), [(8, true)], "the window came back");
         }
     }
 

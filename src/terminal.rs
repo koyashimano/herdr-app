@@ -222,9 +222,16 @@ pub struct TerminalView {
     sending: Vec<(u64, &'static str)>,
     grid: Rc<RefCell<Grid>>,
     focus: FocusHandle,
+    /// The focus this view last decided on: reported to the core, pending
+    /// until attached, or left unsent when restored passively.
     was_focused: bool,
     focus_seen: bool,
     pending_focus: bool,
+    /// The channel was told this terminal has focus: a new channel (after
+    /// `connect`) is told again when it attaches.
+    told_focus: bool,
+    /// Drawn since the last `blur`: only then may activation report its focus.
+    drawn: bool,
     /// The window frame this terminal was last put on screen in (`FRAME`).
     shown_in: Cell<u64>,
     /// When the person last typed or sent an active pointer event here.
@@ -447,6 +454,8 @@ impl TerminalView {
             was_focused: false,
             focus_seen: false,
             pending_focus: false,
+            told_focus: false,
+            drawn: false,
             shown_in: Cell::new(0),
             typed_at: Cell::new(None),
             scrolled: point(0.0, 0.0),
@@ -509,6 +518,10 @@ impl TerminalView {
                 Some(wait)
             }
         };
+        // The new channel hears the focus the old one was told.
+        if std::mem::take(&mut self.told_focus) {
+            self.pending_focus = true;
+        }
         self.selection_changed(cx);
         let address = self.address.clone();
         let deadline = cx.background_executor().timer(self.attach_deadline.saturating_duration_since(cx.background_executor().now()));
@@ -590,6 +603,7 @@ impl TerminalView {
                 g.refresh_theme(&vt::theme(), cell, preference);
                 if std::mem::take(&mut self.pending_focus) {
                     g.core.focus(attached.channel, true);
+                    self.told_focus = true;
                 }
                 drop(g);
                 if let Some(t) = attached.terminal.get("title").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
@@ -632,6 +646,14 @@ impl TerminalView {
             self.title = shown.into_owned();
             cx.emit(TerminalEvent::TitleChanged);
         }
+    }
+
+    /// Stands in for a successful attach on `channel` of `core`.
+    #[cfg(test)]
+    pub(crate) fn use_test_channel(&self, core: Arc<Core>, channel: u32) {
+        let mut g = self.grid.borrow_mut();
+        g.core = core;
+        g.channel = Some(channel);
     }
 
     #[cfg(test)]
@@ -816,10 +838,42 @@ impl TerminalView {
         self.shown_in.set(FRAME.load(Ordering::Relaxed));
     }
 
-    /// A hidden pane cannot render its focus loss.
+    /// Tells the core whether the program has focus: this terminal or its find
+    /// field has the keyboard while the window is active, so programs (focus
+    /// reporting, DECSET 1004) also lose focus when the window goes to the
+    /// background. Render calls it for pane focus; `AppWindow` calls it when the
+    /// window's activation changes, which a hidden window may not draw.
+    pub fn report_focus(&mut self, window: &Window, cx: &App) {
+        // A hidden pane already reported its loss (`blur`), and must not
+        // gain focus it cannot show.
+        if !self.drawn {
+            return;
+        }
+        let report = self.owns_keyboard_focus(window, cx) && window.is_window_active();
+        let focus_seen = std::mem::replace(&mut self.focus_seen, true);
+        if report != self.was_focused {
+            self.was_focused = report;
+            let g = self.grid.borrow();
+            // Restoring the window's focus handle is passive.
+            if focus_seen || !g.size_control {
+                if let Some(ch) = g.channel {
+                    g.core.focus(ch, report);
+                    self.told_focus = report;
+                } else {
+                    self.pending_focus = report;
+                    self.told_focus = false;
+                }
+            }
+        }
+    }
+
+    /// A hidden pane cannot render its focus loss. Until it is drawn again,
+    /// the window's activation doesn't give it focus either.
     pub fn blur(&mut self) {
         self.focus_seen = true;
+        self.drawn = false;
         self.pending_focus = false;
+        self.told_focus = false;
         if self.was_focused {
             self.was_focused = false;
             let g = self.grid.borrow();
@@ -3290,19 +3344,8 @@ impl Render for TerminalView {
         // only installing the terminal's IME handler when its own focus handle
         // owns keyboard input.
         let focused = terminal_focused || search_focused;
-        let focus_seen = std::mem::replace(&mut self.focus_seen, true);
-        if focused != self.was_focused {
-            self.was_focused = focused;
-            let g = self.grid.borrow();
-            // Restoring the window's focus handle is passive.
-            if focus_seen || !g.size_control {
-                if let Some(ch) = g.channel {
-                    g.core.focus(ch, focused);
-                } else {
-                    self.pending_focus = focused;
-                }
-            }
-        }
+        self.drawn = true;
+        self.report_focus(window, cx);
         let show_fit = self.grid.borrow().show_fit();
         let cell = cell_size(window);
         let hover = self.grid.borrow().hover;
@@ -6729,5 +6772,316 @@ mod tests {
         assert_eq!(super::bidi_shift_x(&row, 5.0, 10.0, false), 35.0, "column 0 of the bottom row is logical column 3");
         assert_eq!(super::bidi_shift_x(&vt.viewport_row(0).unwrap(), 5.0, 10.0, false), 5.0, "a blank row is unchanged");
         assert!(vt.viewport_row(2).is_none());
+    }
+
+    use crate::hc::sent_focus;
+
+    /// Terminals drawn the way the window draws them (cached views), told of
+    /// the window's activation the way `AppWindow` tells them.
+    struct FocusRoot {
+        terminals: Vec<gpui::Entity<super::TerminalView>>,
+        shown: bool,
+        _activation: gpui::Subscription,
+    }
+
+    impl FocusRoot {
+        fn new(core: &std::sync::Arc<crate::hc::Core>, count: usize, size_control: bool, shown: bool, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> Self {
+            use gpui::AppContext as _;
+            let terminals = (0..count).map(|_| cx.new(|cx| {
+                let terminal = super::TerminalView::attach(core.clone(), "t1".into(), (40, 5), cx);
+                terminal.grid.borrow_mut().size_control = size_control;
+                terminal
+            })).collect();
+            let _activation = cx.observe_window_activation(window, |root: &mut FocusRoot, window, cx| {
+                for terminal in root.terminals.clone() {
+                    terminal.update(cx, |terminal, cx| terminal.report_focus(window, cx));
+                }
+            });
+            FocusRoot { terminals, shown, _activation }
+        }
+    }
+
+    impl gpui::Render for FocusRoot {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use gpui::*;
+            div().size_full().flex().flex_col()
+                .children(self.terminals.iter().filter(|_| self.shown).map(|terminal| div().h(px(100.)).child(crate::window::cached(terminal))))
+        }
+    }
+
+    /// The core is closed, so attaching (at the latest by its deadline) fails
+    /// at once; then stand in for a successful attach on each channel.
+    fn attach_test_channels(cx: &mut gpui::TestAppContext, core: &std::sync::Arc<crate::hc::Core>, terminals: &[(&gpui::Entity<super::TerminalView>, u32)]) {
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        for (terminal, channel) in terminals {
+            terminal.update(cx, |terminal, _| terminal.use_test_channel(core.clone(), *channel));
+        }
+    }
+
+    /// `channels.len()` terminals on a core whose frames go to the returned
+    /// receiver, attached on `channels`, drawn if `shown`.
+    fn focus_report_window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        channels: &[u32],
+        size_control: bool,
+        shown: bool,
+    ) -> (gpui::Entity<FocusRoot>, std::sync::mpsc::Receiver<Vec<u8>>, &'a mut gpui::VisualTestContext) {
+        cx.update(gpui_base::init);
+        let (core, frames) = crate::hc::test_core(true);
+        let (root, cx) = cx.add_window_view(|window, cx| FocusRoot::new(&core, channels.len(), size_control, shown, window, cx));
+        let terminals = root.read_with(cx, |root, _| root.terminals.clone());
+        attach_test_channels(cx, &core, &terminals.iter().zip(channels.iter().copied()).collect::<Vec<_>>());
+        assert_eq!(sent_focus(&frames), []);
+        (root, frames, cx)
+    }
+
+    fn set_window_active(cx: &mut gpui::VisualTestContext, active: bool) {
+        if active {
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+        } else {
+            cx.deactivate_window();
+        }
+        cx.update(|window, _| assert_eq!(window.is_window_active(), active, "the test platform did not change activation"));
+    }
+
+    fn focus_terminal(cx: &mut gpui::VisualTestContext, terminal: &gpui::Entity<super::TerminalView>) {
+        cx.update(|window, app| terminal.update(app, |terminal, cx| terminal.focus.focus(window, cx)));
+        cx.run_until_parked();
+    }
+
+    fn terminal(cx: &mut gpui::VisualTestContext, root: &gpui::Entity<FocusRoot>, index: usize) -> gpui::Entity<super::TerminalView> {
+        root.read_with(cx, |root, _| root.terminals[index].clone())
+    }
+
+    fn the_focused_terminal_reports_window_activation(cx: &mut gpui::TestAppContext, draws: bool) {
+        let (root, frames, cx) = focus_report_window(cx, &[7], false, true);
+        set_window_active(cx, true);
+        let pane = terminal(cx, &root, 0);
+        focus_terminal(cx, &pane);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+        if !draws {
+            // From here on nothing is drawn, as in a hidden window (Cmd+H,
+            // minimized, another Space): only the activation observer reports.
+            cx.skip_drawing();
+        }
+        for _ in 0..2 {
+            set_window_active(cx, false);
+            assert_eq!(sent_focus(&frames), [(7, false)], "the window went to the background");
+            set_window_active(cx, true);
+            assert_eq!(sent_focus(&frames), [(7, true)], "the window came back");
+        }
+    }
+
+    #[gpui::test]
+    fn the_focused_terminal_reports_window_activation_to_the_core(cx: &mut gpui::TestAppContext) {
+        the_focused_terminal_reports_window_activation(cx, true);
+    }
+
+    #[gpui::test]
+    fn the_focused_terminal_reports_window_activation_without_a_frame(cx: &mut gpui::TestAppContext) {
+        the_focused_terminal_reports_window_activation(cx, false);
+    }
+
+    fn a_pane_focused_in_the_background_alone_gains_focus(cx: &mut gpui::TestAppContext, draws: bool) {
+        let (root, frames, cx) = focus_report_window(cx, &[7, 8], false, true);
+        set_window_active(cx, true);
+        let pane = terminal(cx, &root, 0);
+        focus_terminal(cx, &pane);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+        if !draws {
+            // Nothing drawn from here on: only the activation observer reports.
+            cx.skip_drawing();
+        }
+        set_window_active(cx, false);
+        assert_eq!(sent_focus(&frames), [(7, false)]);
+        let pane = terminal(cx, &root, 1);
+        focus_terminal(cx, &pane);
+        assert_eq!(sent_focus(&frames), [], "focus moves between panes of a background window unreported");
+        set_window_active(cx, true);
+        assert_eq!(sent_focus(&frames), [(8, true)], "only the pane focused now gains focus");
+    }
+
+    #[gpui::test]
+    fn a_pane_focused_in_the_background_alone_gains_focus_on_activation(cx: &mut gpui::TestAppContext) {
+        a_pane_focused_in_the_background_alone_gains_focus(cx, true);
+    }
+
+    #[gpui::test]
+    fn a_pane_focused_in_the_background_alone_gains_focus_without_a_frame(cx: &mut gpui::TestAppContext) {
+        a_pane_focused_in_the_background_alone_gains_focus(cx, false);
+    }
+
+    #[gpui::test]
+    fn focus_moves_with_the_active_window(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_base::init);
+        let (core, frames) = crate::hc::test_core(true);
+        let a = cx.add_window(|window, cx| FocusRoot::new(&core, 1, false, true, window, cx));
+        let b = cx.add_window(|window, cx| FocusRoot::new(&core, 1, false, true, window, cx));
+        let first = |window: gpui::WindowHandle<FocusRoot>, cx: &mut gpui::TestAppContext| window.update(cx, |root, _, _| root.terminals[0].clone()).unwrap();
+        let (in_a, in_b) = (first(a, cx), first(b, cx));
+        attach_test_channels(cx, &core, &[(&in_a, 7), (&in_b, 8)]);
+        let mut cx_a = gpui::VisualTestContext::from_window(a.into(), cx);
+        let mut cx_b = gpui::VisualTestContext::from_window(b.into(), cx);
+        set_window_active(&mut cx_a, true);
+        focus_terminal(&mut cx_a, &in_a);
+        focus_terminal(&mut cx_b, &in_b);
+        assert_eq!(sent_focus(&frames), [(7, true)], "B's window is in the background");
+        // Nothing drawn from here on: only the activation observers report.
+        cx.skip_drawing();
+        set_window_active(&mut cx_b, true);
+        cx_a.update(|window, _| assert!(!window.is_window_active()));
+        assert_eq!(sent_focus(&frames), [(7, false), (8, true)]);
+        set_window_active(&mut cx_a, true);
+        assert_eq!(sent_focus(&frames), [(8, false), (7, true)]);
+    }
+
+    #[gpui::test]
+    fn a_passively_restored_focus_still_follows_window_activation(cx: &mut gpui::TestAppContext) {
+        let (root, frames, cx) = focus_report_window(cx, &[7], true, false);
+        set_window_active(cx, true);
+        let pane = terminal(cx, &root, 0);
+        focus_terminal(cx, &pane);
+        assert_eq!(sent_focus(&frames), [], "an undrawn terminal reports nothing");
+        root.update(cx, |root, cx| { root.shown = true; cx.notify(); });
+        cx.run_until_parked();
+        assert_eq!(sent_focus(&frames), [], "the first draw restores focus passively");
+        // Nothing drawn from here on: only the activation observer reports.
+        cx.skip_drawing();
+        set_window_active(cx, false);
+        assert_eq!(sent_focus(&frames), [(7, false)]);
+        set_window_active(cx, true);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+    }
+
+    #[gpui::test]
+    fn the_find_field_keeps_reporting_window_activation(cx: &mut gpui::TestAppContext) {
+        let (root, frames, cx) = focus_report_window(cx, &[7], false, true);
+        let terminal = terminal(cx, &root, 0);
+        set_window_active(cx, true);
+        focus_terminal(cx, &terminal);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+        cx.update(|window, app| terminal.update(app, |terminal, cx| terminal.open_search(window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let terminal = terminal.read(app);
+            assert!(!terminal.focus.is_focused(window) && terminal.find_field_focused(window, app));
+        });
+        assert_eq!(sent_focus(&frames), [], "the find field is part of the terminal");
+        // Nothing drawn from here on: only the activation observer reports.
+        cx.skip_drawing();
+        set_window_active(cx, false);
+        assert_eq!(sent_focus(&frames), [(7, false)]);
+        set_window_active(cx, true);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+    }
+
+    #[gpui::test]
+    fn an_attaching_terminal_reports_activation_once_attached(cx: &mut gpui::TestAppContext) {
+        let (root, frames, cx) = focus_report_window(cx, &[7], false, true);
+        let terminal = terminal(cx, &root, 0);
+        terminal.update(cx, |terminal, _| terminal.grid.borrow_mut().channel = None);
+        set_window_active(cx, true);
+        focus_terminal(cx, &terminal);
+        assert_eq!(sent_focus(&frames), [], "no channel yet");
+        // Nothing drawn from here on: only the activation observer reports.
+        cx.skip_drawing();
+        set_window_active(cx, false);
+        let (_tx, stream) = async_channel::unbounded();
+        terminal.update(cx, |terminal, cx| {
+            let fitted = terminal.grid.borrow().fitted;
+            let attached = crate::hc::Attached { channel: 7, stream, terminal: Value::Null, size_control: false };
+            assert!(terminal.attached(Ok(attached), fitted, cx).is_some());
+        });
+        cx.run_until_parked();
+        assert_eq!(sent_focus(&frames), [], "attached in the background: the focus was withdrawn");
+        set_window_active(cx, true);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+    }
+
+    #[gpui::test]
+    fn a_reconnected_terminal_tells_its_new_channel_it_has_focus(cx: &mut gpui::TestAppContext) {
+        let (root, frames, cx) = focus_report_window(cx, &[7], false, true);
+        let terminal = terminal(cx, &root, 0);
+        set_window_active(cx, true);
+        focus_terminal(cx, &terminal);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+        let (core, new_frames) = crate::hc::test_core(true);
+        terminal.update(cx, |terminal, cx| terminal.reattach(core, cx));
+        // The new core is closed too: let its attach fail before standing in for it.
+        cx.run_until_parked();
+        assert_eq!(sent_focus(&new_frames), [], "nothing before the new channel attaches");
+        attach_on(cx, &terminal, 9);
+        assert_eq!(sent_focus(&new_frames), [(9, true)]);
+        set_window_active(cx, false);
+        assert_eq!(sent_focus(&new_frames), [(9, false)]);
+        assert_eq!(sent_focus(&frames), [], "the old channel hears nothing more");
+    }
+
+    /// Attaches `terminal` on `channel`, as a successful attach reply would.
+    fn attach_on(cx: &mut gpui::VisualTestContext, terminal: &gpui::Entity<super::TerminalView>, channel: u32) {
+        let (tx, stream) = async_channel::unbounded();
+        std::mem::forget(tx);
+        terminal.update(cx, |terminal, cx| {
+            let fitted = terminal.grid.borrow().fitted;
+            let attached = crate::hc::Attached { channel, stream, terminal: Value::Null, size_control: false };
+            assert!(terminal.attached(Ok(attached), fitted, cx).is_some());
+        });
+        cx.run_until_parked();
+    }
+
+    /// A focused terminal reconnects while the window goes to the background:
+    /// its new channel is not told it has focus until the window comes back.
+    fn reconnect_in_the_background(cx: &mut gpui::TestAppContext, lost_first: bool) {
+        let (root, frames, cx) = focus_report_window(cx, &[7], false, true);
+        let terminal = terminal(cx, &root, 0);
+        set_window_active(cx, true);
+        focus_terminal(cx, &terminal);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+        let (core, new_frames) = crate::hc::test_core(true);
+        if lost_first {
+            // As the stream's loss leaves it: no channel, the focus still told.
+            terminal.update(cx, |terminal, _| terminal.grid.borrow_mut().channel = None);
+            set_window_active(cx, false);
+            terminal.update(cx, |terminal, cx| terminal.reattach(core, cx));
+        } else {
+            terminal.update(cx, |terminal, cx| terminal.reattach(core, cx));
+            set_window_active(cx, false);
+        }
+        cx.run_until_parked();
+        attach_on(cx, &terminal, 9);
+        assert_eq!(sent_focus(&new_frames), [], "attached in the background");
+        set_window_active(cx, true);
+        assert_eq!(sent_focus(&new_frames), [(9, true)]);
+        assert_eq!(sent_focus(&frames), [], "the old channel hears nothing more");
+    }
+
+    #[gpui::test]
+    fn a_lost_terminal_reattached_in_the_background_waits_for_activation(cx: &mut gpui::TestAppContext) {
+        reconnect_in_the_background(cx, true);
+    }
+
+    #[gpui::test]
+    fn a_terminal_reattaching_when_the_window_leaves_waits_for_activation(cx: &mut gpui::TestAppContext) {
+        reconnect_in_the_background(cx, false);
+    }
+
+    #[gpui::test]
+    fn a_pane_hidden_in_the_background_stays_unfocused(cx: &mut gpui::TestAppContext) {
+        let (root, frames, cx) = focus_report_window(cx, &[7], false, true);
+        let terminal = terminal(cx, &root, 0);
+        set_window_active(cx, true);
+        focus_terminal(cx, &terminal);
+        assert_eq!(sent_focus(&frames), [(7, true)]);
+        set_window_active(cx, false);
+        assert_eq!(sent_focus(&frames), [(7, false)]);
+        root.update(cx, |root, cx| { root.shown = false; cx.notify(); });
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, _| terminal.blur());
+        assert_eq!(sent_focus(&frames), [], "blur after the window's loss");
+        set_window_active(cx, true);
+        cx.update(|window, app| assert!(terminal.read(app).focus.is_focused(window), "the hidden pane keeps the keyboard"));
+        assert_eq!(sent_focus(&frames), [], "a hidden pane gains no focus");
     }
 }

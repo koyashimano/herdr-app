@@ -663,7 +663,7 @@ pub fn offline() -> Arc<Core> {
 }
 
 #[cfg(test)]
-fn test_core(closed: bool) -> (Arc<Core>, mpsc::Receiver<Vec<u8>>) {
+pub(crate) fn test_core(closed: bool) -> (Arc<Core>, mpsc::Receiver<Vec<u8>>) {
     let (writer, frames) = mpsc::channel();
     let (lost_tx, lost) = async_channel::bounded(1);
     std::mem::forget(lost_tx);
@@ -677,6 +677,19 @@ fn test_core(closed: bool) -> (Arc<Core>, mpsc::Receiver<Vec<u8>>) {
         lost,
     });
     (core, frames)
+}
+
+/// The FOCUS frames (channel, focused) a `test_core` sent since the last call.
+#[cfg(test)]
+pub(crate) fn sent_focus(frames: &mpsc::Receiver<Vec<u8>>) -> Vec<(u32, bool)> {
+    frames.try_iter()
+        .map(|frame| read_frame(&mut &frame[..]).expect("a whole frame"))
+        .filter(|(_, kind, _)| *kind == FOCUS)
+        .map(|(channel, _, payload)| match payload[..] {
+            [focused @ (0 | 1)] => (channel, focused == 1),
+            _ => panic!("a FOCUS frame carries one byte, 0 or 1: {payload:?}"),
+        })
+        .collect()
 }
 
 #[cfg(test)]
