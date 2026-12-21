@@ -3,7 +3,7 @@
 // order, word starts and runs rank higher. Empty: recent first, then every
 // group. Choices are entries of their own ("Layout: Zen"); commands that need
 // a name ask for it. Mods add entries of their own with `palette` in their
-// mod.json. Enter runs, ↑/↓ move, Esc closes.
+// mod.json. Enter runs, ↑/↓ (or Ctrl+N/P) move, Esc closes.
 // The app's own mod: rewritten from the binary on every start.
 
 import { View, div, svg } from "gpui-kit";
@@ -424,7 +424,7 @@ export default class Palette extends View {
       .gap(10)
       .bg(t.popover)
       .on_key_down((e, cx) => {
-        const k = e.key;
+        const k = { "ctrl-n": "down", "ctrl-p": "up" }[e.keystroke] ?? e.key;
         if (k === "escape") return this.close();
         // Stops at the ends: wrapping jumps out of sight.
         if (k === "down") this.at = Math.min(this.at + 1, rows.length - 1);

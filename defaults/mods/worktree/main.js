@@ -276,8 +276,9 @@ export default class Worktree extends View {
     if (e.key === "escape") return this.close();
     if (this.opening) {
       const n = this.shown().length;
-      if (e.key === "enter") this.open(this.shown()[this.at]);
-      else if ((e.key === "down" || e.key === "up") && n) this.at = (this.at + (e.key === "down" ? 1 : n - 1)) % n;
+      const k = { "ctrl-n": "down", "ctrl-p": "up" }[e.keystroke] ?? e.key;
+      if (k === "enter") this.open(this.shown()[this.at]);
+      else if ((k === "down" || k === "up") && n) this.at = (this.at + (k === "down" ? 1 : n - 1)) % n;
       else return;
       cx.stop_propagation();
       return cx.notify();

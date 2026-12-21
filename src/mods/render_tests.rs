@@ -2046,3 +2046,150 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
 }
+
+/// A mod with one focused text field (`state` and `element` name its gpui-base
+/// pair) and a parent that logs the keys reaching it. `shown` reads
+/// `value|log`, with the value's newlines as `/`.
+struct InputDemo {
+    context: gpui::VisualTestContext,
+    view: gpui::Entity<herdr_shell::ScriptView>,
+    _staged: Staged,
+}
+
+impl InputDemo {
+    fn new(cx: &mut TestAppContext, state: &str, element: &str) -> Self {
+        let staged = Staged::new();
+        std::fs::write(staged.0.join("main.js"), format!(r#"
+import {{ View, div }} from "gpui-kit";
+import {{ v_flex, InputState, Input, TextareaState, Textarea }} from "gpui-base";
+export default class Demo extends View {{
+  init() {{
+    this.log = [];
+    this.input = {state};
+    this.input.on("change", (_e, cx) => cx.notify());
+    this.input.focus();
+  }}
+  render() {{
+    return v_flex().w(300).h(200)
+      // Typed characters reach here too, before the input inserts them.
+      .on_key_down((e, cx) => {{ if (e.keystroke.length > 1) {{ this.log.push(e.keystroke); cx.notify(); }} }})
+      .child({element}.new(this.input).h(90))
+      .child(div().child(`value=${{this.input.value().replace(/\n/g, "/")}}|log=${{this.log.join(" ")}}|`));
+  }}
+}}
+"#)).unwrap();
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+        let mut context = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window
+            .root(&mut context)
+            .unwrap()
+            .read_with(&context, |root, cx| root.0.read(cx).content().clone().downcast().unwrap());
+        let mut demo = Self { context, view, _staged: staged };
+        demo.settle();
+        demo
+    }
+    fn settle(&mut self) {
+        self.context.run_until_parked();
+        self.context.update(|window, cx| window.draw(cx).clear(cx));
+        self.context.run_until_parked();
+    }
+    fn keys(&mut self, keys: &str) -> &mut Self {
+        self.context.simulate_keystrokes(keys);
+        self
+    }
+    fn type_text(&mut self, text: &str) -> &mut Self {
+        self.context.simulate_input(text);
+        self
+    }
+    fn shown(&mut self) -> String {
+        self.settle();
+        let tree = self.view.read_with(&self.context, |view, _| {
+            view.snapshot().map(herdr_shell::RenderSnapshot::debug_tree).unwrap_or_default()
+        });
+        let line = tree.split("value=").nth(1).unwrap_or_else(|| panic!("{tree}"));
+        line[..line.rfind('|').unwrap()].to_owned()
+    }
+}
+
+// Cocoa's Control keys for deleting and moving: GPUI's macOS layer never
+// passes Control chords to NSTextInputContext, so the input binds them itself.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn input_edits_with_macos_control_keys(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let mut demo = InputDemo::new(cx, "InputState.new({})", "Input");
+    assert_eq!(demo.type_text("abcd").keys("ctrl-h").shown(), "abc|log=");
+    assert_eq!(demo.keys("ctrl-b ctrl-b").type_text("x").shown(), "axbc|log=");
+    assert_eq!(demo.keys("ctrl-f").type_text("y").shown(), "axbyc|log=");
+    assert_eq!(demo.keys("ctrl-b ctrl-b ctrl-k").shown(), "ax|log=");
+    assert_eq!(demo.keys("ctrl-a ctrl-k").shown(), "|log=");
+
+    // In a textarea Ctrl+P/N move between lines, as Up/Down do.
+    let mut demo = InputDemo::new(cx, r#"TextareaState.new({ value: "a\nb", rows: 3 })"#, "Textarea");
+    assert_eq!(demo.keys("cmd-down ctrl-p").type_text("x").shown(), "ax/b|log=");
+    assert_eq!(demo.keys("ctrl-n").type_text("y").shown(), "ax/by|log=");
+}
+
+// A single-line input leaves the arrows and Ctrl+N/P to its parent, which
+// moves a list's selection with them.
+#[gpui::test]
+fn single_line_input_passes_on_ctrl_n_p(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let mut demo = InputDemo::new(cx, "InputState.new({})", "Input");
+    assert_eq!(demo.type_text("q").keys("down up ctrl-n ctrl-p").shown(), "q|log=down up ctrl-n ctrl-p");
+}
+
+// The worktree mod maps the keys the same way, but only once its list of
+// worktrees is open, which takes a git fixture.
+#[gpui::test]
+fn lists_move_with_ctrl_n_and_ctrl_p(cx: &mut TestAppContext) {
+    use gpui::VisualTestContext;
+
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut ran = |entry: &str, keys: &str| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("appHome".into(), json!(staged.0.to_string_lossy()));
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        let home = staged.0.join("login-home");
+        std::fs::create_dir_all(&home).unwrap();
+        static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
+        let policy = Policy::new()
+            // A store of its own: Enter adds to the palette's recent rows, reordering them.
+            .with_storage_path(staged.0.join(format!("store-keys-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
+            .with_capabilities(capabilities_at(home, staged.0.clone(), true))
+            .with_host_module(module(values, calls.clone())).unwrap();
+        herdr_shell::policy::set_default(policy);
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let root = staged.0.join(entry);
+        let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&root, window, cx).unwrap()));
+        let mut context = VisualTestContext::from_window(window.into(), cx);
+        context.run_until_parked();
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        context.run_until_parked();
+        // Its input has focus, as when the popup opens.
+        for key in keys.split(' ') {
+            context.simulate_keystrokes(key);
+            context.run_until_parked();
+            context.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        context.run_until_parked();
+        context.update(|window, _| window.remove_window());
+        context.run_until_parked();
+        let calls = calls.borrow();
+        assert!(calls.unexpected.is_empty(), "{entry}: {:?}", calls.unexpected);
+        calls.effects.iter().filter(|(name, _)| name == "run").cloned().collect::<Vec<_>>()
+    };
+    for entry in ["frame/palette", "mods/picker"] {
+        let first = ran(entry, "enter");
+        let second = ran(entry, "down enter");
+        assert_eq!(first.len(), 1, "{entry}: {first:?}");
+        assert_ne!(first, second, "{entry}");
+        assert_eq!(ran(entry, "ctrl-n enter"), second, "{entry}");
+        assert_eq!(ran(entry, "down down ctrl-p enter"), second, "{entry}");
+        assert_eq!(ran(entry, "ctrl-n ctrl-p enter"), first, "{entry}");
+    }
+    // The input binds no Ctrl+D, so the picker still closes the selected tab with it.
+    assert_eq!(ran("mods/picker", "ctrl-d"), [("run".to_owned(), vec![json!("tab.close"), json!({"id":"tab1"})])]);
+}
