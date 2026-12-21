@@ -9,11 +9,14 @@ import { herdEnabled, herdPage } from "./pages/herd.js";
 import { alertsPage } from "./pages/alerts.js";
 import { updatesPage } from "./pages/updates.js";
 import { privacyPage } from "./pages/privacy.js";
+import { agentsPage } from "./pages/agents.js";
 
 const sections = () => [
   { id: "look", title: "Look", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
   { id: "machines", title: herdEnabled() ? "Your herd" : "Machines", icon: "server" },
+  // Resume hooks are shell scripts: not on Windows.
+  ...(window()?.platform === "windows" ? [] : [{ id: "agents", title: "Agents", icon: "bot" }]),
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "updates", title: "Updates", icon: "refresh" },
   { id: "privacy", title: "Privacy", icon: "shield" },
@@ -64,6 +67,8 @@ export default class Settings extends View {
       this.rootScroll = ScrollHandle.new();
       if (section === "machines") this.enterHerd(cx);
     }
+    // Choosing Agents again checks again (after installing jq or an agent, say).
+    if (section === "agents") this.refreshAgents(cx);
     this.focus(cx);
     cx.notify();
   }
@@ -202,4 +207,4 @@ export default class Settings extends View {
   }
 }
 
-Object.assign(Settings.prototype, ui, store, lookPage, keyboardPage, herdPage, alertsPage, updatesPage, privacyPage);
+Object.assign(Settings.prototype, ui, store, lookPage, keyboardPage, herdPage, alertsPage, updatesPage, privacyPage, agentsPage);

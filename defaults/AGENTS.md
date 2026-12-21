@@ -140,8 +140,11 @@ the highlighted line shows where it will land.
   terminal, and a program exiting closes its pane, even if Herdr was closed.
   Terminal panes are kept by their machine's core (`keep: true`). A lost
   terminal (core crash, reboot, logout) gets a shell in its last folder,
-  with the same address; its original command is never run again. Splits
-  and mod panes stay. An exited or killed terminal is closed, not restarted.
+  with the same address; its original command is never run again. The
+  exception: with herdr-core 0.1.23 or later, a program that reported how
+  to resume (OSC 7577) is started again under that shell (see Agents under
+  Commands). Splits and mod panes stay. An exited or killed terminal is
+  closed, not restarted.
   Focus, zoom, recent spaces, settled tabs and seen attention stay on this screen.
 - Every terminal is a core terminal. Herdr labels the ones it starts with
   `herdr.space=<id>` and `herdr.tab=<id>`. **A terminal with those
@@ -888,7 +891,23 @@ The main ones:
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (open or raise the movable Settings window and optionally select a section)
-  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
+  (sections: `look`, `machines`, `agents` (not on Windows), `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
+  Agents sets up, updates and removes resume after a restart for Claude Code, Codex,
+  OpenCode 2 and Antigravity CLI on this computer. It needs herdr-core 0.1.23 or later
+  (which gives programs `OSC7577_TOKEN`). Setting up puts a script or plugin in the
+  agent's own folder (`~/.claude/hooks/herdr-resume.sh`, `~/.codex/hooks/herdr-resume.sh`,
+  `~/.gemini/config/hooks/herdr-resume.sh`, `~/.config/opencode/plugins/herdr-resume/`)
+  and registers it (`~/.claude/settings.json`, `~/.codex/hooks.json`,
+  `~/.gemini/config/hooks.json`; OpenCode loads the folder by itself). The agent then
+  reports its resume command, and a lost terminal starts it again in its conversation.
+  It covers agents started after setup. An agent that is a terminal's first process
+  (`hc run --keep -- claude`) resumes too, but if that process itself is killed by a
+  signal other than SIGTERM or SIGHUP (`kill -9`, a crash), its terminal comes back as
+  a shell; a terminal lost again within 10 seconds of a resume gets a shell. Launch options (model, permission mode and the like) aren't carried over;
+  Codex always gets `--no-daemon` and agy `--no-server`. The paths are fixed:
+  `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `XDG_CONFIG_HOME` are ignored. Other keys and
+  hooks are kept; Remove takes out only these (restart running agents afterwards).
+  Hooks need `jq`; Codex runs them once the person trusts them in Codex (`/hooks`).
   `app.check_updates` (check on demand, including when automatic checks are off), `app.download_update` (stage a release reported by `updates().app.available`), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,

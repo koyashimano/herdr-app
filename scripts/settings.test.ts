@@ -120,7 +120,7 @@ mock.module("herdr", () => ({
   layoutOptions: () => ({}),
   unavailableLayoutOptions: () => unavailable,
   shared: (key: string) => key === "herd.enabled" ? herdEnabled : shown.name,
-  home: () => "/home", appHome: () => "/home", setShared: () => {},
+  home: () => "/home", appHome: () => "/home", setShared: () => {}, knownAgents: async () => [],
   notify: (n: any) => { disk.toasts.push(n); },
   readTextFile: async () => {
     if (disk.readFail) throw new Error(disk.readFail);

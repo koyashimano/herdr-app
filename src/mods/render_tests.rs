@@ -244,6 +244,26 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
+                // Settings > Agents: the shipped resume files, and agents without any setup yet.
+                "readTextFile" if first.as_str().is_some_and(|p| p.starts_with("/fixture/app/frame/settings/resume/")) => Some(json!("shipped")),
+                "readTextFile"
+                    if first.as_str().is_some_and(|p| {
+                        ["/fixture/.claude/", "/fixture/.codex/", "/fixture/.gemini/config/", "/fixture/.config/opencode/plugins/herdr-resume/"]
+                            .iter()
+                            .any(|dir| p.starts_with(dir))
+                    }) =>
+                {
+                    Some(Value::Null)
+                }
+                "exec" if first == "jq" && a.get(1).map(from_host) == Some(json!(["--version"])) => {
+                    Some(json!({"code":0,"stdout":"jq-1.7.1\n","stderr":""}))
+                }
+                "exec" if first == "opencode" && a.get(1).map(from_host) == Some(json!(["--version"])) => {
+                    Some(json!({"code":0,"stdout":"opencode v2.6.6\n","stderr":""}))
+                }
+                "exec" if first == "codex" && a.get(1).map(from_host) == Some(json!(["features", "list"])) => {
+                    Some(json!({"code":0,"stdout":"hooks                                    stable             true\n","stderr":""}))
+                }
                 "writeTextFile" if first == "/fixture/app/settings.json" => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
@@ -1399,11 +1419,39 @@ fn option_key_settings_are_only_shown_on_macos(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn agent_resume_settings_show_each_agent_except_on_windows(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let rows = "this.resume = { jq: false, rows: { \
+        claude: { state: 'on', installed: true }, codex: { state: 'update', installed: true }, \
+        opencode: { state: 'off', installed: false }, agy: { state: 'unknown', installed: true, error: 'broken JSON' } } }; \
+        this.agentsOutcome = { codex: { error: 'Cannot save' } };";
+    for platform in ["linux", "windows", "macos"] {
+        let mut p = props();
+        p["section"] = json!("agents");
+        let mut values = fixture(true, p, updates("current", "current"));
+        values.insert("window".into(), json!({"platform":platform}));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(rows)).unwrap();
+        assert_eq!(tree.contains("st-s-agents"), platform != "windows", "{platform}: {tree}");
+        if platform == "windows" {
+            assert!(!tree.contains("Resume after a restart"), "{tree}");
+            continue;
+        }
+        for expected in ["Resume after a restart", "Claude Code", "Antigravity CLI", "need jq", "Update available", "trust them", "isn't installed", "Can't check: broken JSON", "Cannot save", "launch options"] {
+            assert!(tree.contains(expected), "{platform}: {expected}: {tree}");
+        }
+        assert!(tree.contains("st-agent-claude-remove") && tree.contains("st-agent-codex-setup"), "{tree}");
+        assert!(!tree.contains("st-agent-opencode-setup"), "nothing to set up for an agent that isn't installed: {tree}");
+        assert!(tree.contains("st-agent-agy-remove") && !tree.contains("st-agent-agy-setup"), "unknown keeps only Remove: {tree}");
+    }
+}
+
+#[gpui::test]
 fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();
     let staged = Staged::new();
-    for section in ["look", "alerts", "privacy", "updates"] {
+    for section in ["look", "alerts", "privacy", "updates", "agents"] {
         let mut p = props();
         p["section"] = json!(section);
         describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();

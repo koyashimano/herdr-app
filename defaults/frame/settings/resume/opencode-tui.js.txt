@@ -1,0 +1,82 @@
+// Installed by Herdr (Settings > Agents). Herdr replaces this folder's files on update and deletes them on remove.
+// Reports `opencode --session <session_id>` to herdr-core (hc) over OSC 7577, so the conversation resumes
+// after a restart. An OpenCode 2.x TUI plugin: server plugins run in the shared background service
+// (outside the terminal), the TUI runs inside it.
+// Every second it looks at the session the TUI shows and reports when it changes: a session with
+// messages reports its root session, the home screen reports `opencode`. Launch options (--model and
+// so on) are not carried over.
+// OpenCode removes OSC7577_TOKEN from its environment at startup, so this reads it from the
+// environment the process started with. Reports go out through the TUI's own output (OpenTUI).
+
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+
+const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
+const TOKEN = /^OSC7577_TOKEN=([0-9A-Za-z]+)$/;
+
+function launchToken() {
+  // Linux: the start environment, NUL-separated
+  try {
+    for (const entry of readFileSync(`/proc/${process.pid}/environ`, "utf8").split("\0")) {
+      const token = entry.match(TOKEN)?.[1];
+      if (token) return token;
+    }
+  } catch {
+    // No /proc (macOS): ask ps
+  }
+  try {
+    const env = execFileSync("ps", ["eww", "-o", "command=", "-p", String(process.pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return env.match(/(?:^|\s)OSC7577_TOKEN=([0-9A-Za-z]+)(?=\s|$)/)?.[1] ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export default {
+  id: "herdr-resume",
+  setup(ctx) {
+    const renderer = ctx.renderer;
+    if (!process.env.HC_TERMINAL_ID || typeof renderer?.setProgramResume !== "function") {
+      return;
+    }
+    if (!renderer.canReportResume) {
+      renderer.setProgramResumeToken?.(launchToken());
+      if (!renderer.canReportResume) return;
+    }
+
+    // The argv and cwd to report for the session on screen, or undefined when there's none yet
+    const target = () => {
+      const route = ctx.ui.router.current();
+      if (route?.type === "home") {
+        return { argv: ["opencode"], cwd: process.cwd() };
+      }
+      if (route?.type !== "session" || !SESSION_ID.test(route.sessionID ?? "")) {
+        return undefined;
+      }
+      const id = ctx.data.session.root(route.sessionID) ?? route.sessionID;
+      // Only the latest messages are loaded: any message, even a reply alone, means a conversation
+      const hasConversation = (ctx.data.session.message.list(id) ?? []).length > 0;
+      if (!SESSION_ID.test(id) || !hasConversation) {
+        return undefined;
+      }
+      return { argv: ["opencode", "--session", id], cwd: ctx.data.session.get(id)?.location?.directory ?? process.cwd() };
+    };
+
+    let lastKey;
+    const timer = setInterval(() => {
+      try {
+        const t = target();
+        if (!t || !t.cwd.startsWith("/") || /[\x00-\x1f\x7f]/.test(t.cwd)) return;
+        const key = `${t.cwd} ${t.argv.join(" ")}`;
+        if (key === lastKey) return;
+        if (renderer.setProgramResume(t)) lastKey = key;
+      } catch {
+        // Never stop OpenCode because a report failed
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  },
+};
