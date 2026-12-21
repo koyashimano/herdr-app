@@ -343,6 +343,26 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-f", Replace, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-h", Replace, Some(CONTEXT)),
+        // HERDR (B32): Cocoa's Control keys for deleting and moving
+        // (Ctrl+H/B/F/P/N/K). GPUI's macOS layer never passes Control chords to
+        // NSTextInputContext, so they only work bound here. Ctrl+K deletes
+        // without filling Cocoa's kill buffer.
+        // Single-line inputs leave MoveUp/MoveDown unhandled, so Ctrl+P/N still
+        // reach a list's key handler there, as Up/Down do.
+        // No `ctrl-d` -> Delete: the picker mod closes a tab with Ctrl+D while
+        // its input has focus, and Delete would stop the key there.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-h", Backspace, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-b", MoveLeft, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-f", MoveRight, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-p", MoveUp, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-n", MoveDown, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-k", DeleteToEndOfLine, Some(CONTEXT)),
     ]);
 }
 
